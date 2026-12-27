@@ -39,11 +39,13 @@ dt{color:#b8c6ea}dd{margin:0}
 <dl><dt id="l1">Tilt</dt><dd id="tilt">–</dd><dt id="l2">Roll</dt><dd id="roll">–</dd><dt>Sent</dt><dd id="rate">–</dd><dt>There and back</dt><dd id="rtt">–</dd></dl>
 <script>
 'use strict';
-/* The phone's half of the wand: 50 poses a second as Bluetooth MIDI pitch bends (14 bits), written straight to the FM-1.
- * Channel 1 tilt, 2 roll, 3 shake, 4 the pose's number (last: it closes a pose), 5 the last round trip, 6 and 7 the thumb.
- * The FM-1 sends the number back on channel 16. Nothing leaves the phone but this (in HAND too). */
+/* The phone's half of the wand: each reading of its motion, about 60 a second, as Bluetooth MIDI pitch bends (14 bits), written straight to the FM-1.
+ * Channel 1 tilt, 2 roll, 3 shake, 4 the pose's number (last: it closes a pose), 5 the last round trip, 6 and 7 the thumb,
+ * 8 (HAND) how fast the hand moves.
+ * The FM-1 sends one number in eight back on channel 16. Nothing leaves the phone but this (in HAND too). */
 const $ = id => document.getElementById(id), say = t => { $('say').textContent = t; };
-const SERVICE = '03b80e5a-ede8-4b33-a751-6ce34ec4c700', IO = '7772e5db-3868-4112-a1a9-f2669d106bf3', HZ = 50;
+const SERVICE = '03b80e5a-ede8-4b33-a751-6ce34ec4c700', IO = '7772e5db-3868-4112-a1a9-f2669d106bf3';
+let again = false, poseAt = 0;
 let chr = null, dev = null, timer = 0, busy = false, seq = 0, sentAt = new Map(), rtt = 0, wake = null;
 let tilt = null, roll = 0, shake = 0, faceDown = false, faceSent = false, thumb = null, thumbSent = 'x', sent = 0, skipped = 0;
 
@@ -57,6 +59,7 @@ addEventListener('deviceorientation', e => {
   tilt = Math.asin(Math.max(-1, Math.min(1, uy))) * deg;
   if (Math.hypot(ux, uz) > 0.2) roll = Math.atan2(-ux, uz) * deg;
   faceDown = uz < -0.85;
+  pose();                                              // (at once: a timer would add its own wait)
 });
 addEventListener('devicemotion', e => {
   const a = e.acceleration;
@@ -75,7 +78,10 @@ let hands = null, stream = null, running = false, cm = 0, open = 0, seen = 0, se
 try { const e = JSON.parse(localStorage.getItem('therewolf-ends-3')); if (e && e.low > 0 && e.high > 0 && Math.abs(e.low - e.high) > 2) ends = e; } catch (_) { /* private tab: the usual ends */ }
 /* One-Euro: still when the hand is still, quick when it moves */
 const euro = (cut, beta) => { let x = null, dx = 0, t0 = 0; const k = (c, dt) => 1 / (1 + 1 / (2 * Math.PI * c * dt)); return (v, t) => { const dt = Math.max(0.005, (t - t0) / 1000); if (x === null || dt > 0.4) { x = v; dx = 0; } else { dx += k(1, dt) * ((v - x) / dt - dx); x += k(cut + beta * Math.abs(dx), dt) * (v - x); } t0 = t; return x; }; };
-const calm = euro(1.5, 0.15), calmOpen = euro(1.5, 1);
+const calm = euro(2, 0.35), calmOpen = euro(1.5, 1);
+/* the hand's speed, cm/s: the FM-1 carries on with it until the next look */
+let vel = 0, rawCm = 0, rawT = 0;
+const speed = (v, t) => { const dt = (t - rawT) / 1000; vel = dt > 0.4 || dt <= 0.005 ? 0 : vel + 0.6 * ((v - rawCm) / dt - vel); rawCm = v; rawT = t; };
 /* 21 points, 0..1 of the picture (z on x's scale) -> { cm, open }. Lengths in 3D, so a tilted hand doesn't look farther away */
 function measure(p, w, h) {
   const d = (a, b) => Math.hypot((p[a].x - p[b].x) * w, (p[a].y - p[b].y) * h, (p[a].z - p[b].z) * w);
@@ -88,15 +94,16 @@ function found(res) {
   const p = res.multiHandLandmarks?.[0], v = $('vid'), ink = $('ink'), g = ink.getContext('2d'), w = v.videoWidth, h = v.videoHeight, t = performance.now();
   if (ink.width !== w) { ink.width = w; ink.height = h; }
   g.clearRect(0, 0, w, h);
-  if (!p || !w) { if (t - seen > 250) { faceDown = true; $('big').textContent = 'no hand'; } return; }
+  if (!p || !w) { vel = 0; if (t - seen > 250) { faceDown = true; $('big').textContent = 'no hand'; } return; }
   const m = measure(p, w, h);
   const cut = p.some(q => q.x < 0.01 || q.x > 0.99 || q.y < 0.01 || q.y > 0.99);        // fingers out of the picture: how open it is can't be told
-  cm = calm(m.cm, t); if (!cut) open = calmOpen(m.open, t); side = 1 - (p[0].x + p[9].x) / 2; seen = t; seenN++; faceDown = false;
+  cm = calm(m.cm, t); speed(m.cm, t); if (!cut) open = calmOpen(m.open, t); side = 1 - (p[0].x + p[9].x) / 2; seen = t; seenN++; faceDown = false;
   tilt = -45 + 105 * Math.max(0, Math.min(1, (cm - ends.low) / (ends.high - ends.low)));
   roll = open * 90; shake = cm;
   $('big').textContent = cut && m.cm < 20 ? `${cm.toFixed(0)} cm, a bit higher` : `${cm.toFixed(0)} cm`;
   g.strokeStyle = '#96beff'; g.lineWidth = Math.max(3, w / 120); g.lineJoin = 'round';
   for (const l of LINES) { g.beginPath(); l.forEach((i, k) => g[k ? 'lineTo' : 'moveTo'](p[i].x * w, p[i].y * h)); g.stroke(); }
+  pose();
 }
 const script = src => new Promise((ok, no) => { const e = document.createElement('script'); e.src = src; e.crossOrigin = 'anonymous'; e.onload = ok; e.onerror = () => no(new Error('the hand tracker did not load. Is the phone online?')); document.head.append(e); });
 async function handOn() {
@@ -117,7 +124,8 @@ async function handOn() {
     const t = performance.now();
     if ($('vid').readyState >= 2 && !document.hidden) await hands.send({ image: $('vid') });
     lookMs = performance.now() - t;
-    await new Promise(r => ('requestVideoFrameCallback' in HTMLVideoElement.prototype && !document.hidden ? Promise.race([new Promise(q => $('vid').requestVideoFrameCallback(q)), new Promise(q => setTimeout(q, 200))]).then(r) : setTimeout(r, 33)));
+    /* a slow look: a newer picture is waiting already. A quick one: wait for the next */
+    await new Promise(r => lookMs > 36 ? setTimeout(r, 0) : ('requestVideoFrameCallback' in HTMLVideoElement.prototype && !document.hidden ? Promise.race([new Promise(q => $('vid').requestVideoFrameCallback(q)), new Promise(q => setTimeout(q, 200))]).then(r) : setTimeout(r, 33)));
   }
 }
 function handOff() { running = false; stream?.getTracks().forEach(t => t.stop()); stream = null; $('vid').srcObject = null; }
@@ -145,8 +153,8 @@ function packet(msgs) {
 }
 async function pose() {
   if (!chr) return;
-  if (busy) { skipped++; return; }                      // (the last one is still going out: this one is left, not queued)
-  busy = true;
+  if (busy) { again = true; return; }                   // (the last one is still going out: the newest goes after it, none queue up)
+  busy = true; again = false; poseAt = performance.now();
   try {
     const s = seq = (seq + 1) & 16383;
     const extra = ask.splice(0, 2);
@@ -158,6 +166,7 @@ async function pose() {
       thumbSent = th;
     }
     if (extra.length) await chr.writeValueWithoutResponse(packet(extra));                    // (17 bytes at most, as below)
+    if (fw && mode === 'hand') await chr.writeValueWithoutResponse(packet([bend(7, u14(8192 + 20 * (performance.now() - seen < 200 ? vel : 0)))]));
     if (rtt) { const was = rtt; rtt = 0; await chr.writeValueWithoutResponse(packet([bend(4, u14(was))])); }   // (cleared first: a new one may come during the write)
     sentAt.set(s, performance.now());
     if (sentAt.size > 200) sentAt.delete(sentAt.keys().next().value);
@@ -166,7 +175,10 @@ async function pose() {
     sent++;
   } catch (_) { skipped++; }
   busy = false;
+  if (again) { skipped++; pose(); }
 }
+/* nothing new for a while (a slow camera, a phone with no motion): the last is said again, so that the FM-1 knows we are here */
+const beat = () => { if (performance.now() - poseAt >= 100) pose(); };
 function heard(e) {
   const d = new Uint8Array(e.target.value.buffer, e.target.value.byteOffset, e.target.value.byteLength);
   for (let i = 1, st = 0; i < d.length;) {
@@ -196,7 +208,7 @@ $('go').onclick = async () => {
     c.addEventListener('characteristicvaluechanged', heard);
     await c.startNotifications();
     chr = c; seq = 0; fw = 0; ask = []; faceSent = false; sentAt.clear(); thumbSent = 'x'; busy = false;
-    timer = setInterval(pose, 1000 / HZ);
+    timer = setInterval(beat, 50);
     $('go').textContent = 'Disconnect';
     say(mode === 'hand' ? 'Linked. Hold your hand over the phone.' : tilt === null ? 'Linked, but this phone gives no motion. Is motion allowed for this site?' : `Linked to ${dev.name || 'the FM-1'}. Keep this page open.`);
     keepAwake();
@@ -213,7 +225,7 @@ setInterval(() => {
     $('tilt').textContent = tilt === null ? 'no motion yet' : `${tilt.toFixed(0)}°`;
     $('roll').textContent = tilt === null ? '–' : `${roll.toFixed(0)}°`;
   }
-  $('rate').textContent = chr ? `${sent} a second${skipped ? `, ${skipped} left out` : ''}` : '–';
+  $('rate').textContent = chr ? `${sent} a second` : '–';
   sent = skipped = 0;
 }, 1000);
 </script>
